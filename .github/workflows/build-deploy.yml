@@ -18,6 +18,11 @@
 #         DOCKER_PASSWORD: ${{ secrets.DOCKER_PASSWORD }}
 #         GITOPS_TOKEN: ${{ secrets.GITOPS_TOKEN }}
 name: build-deploy
+# Donde corre: variable CI_RUNNER del repo que llama (Settings > Secrets and variables >
+# Actions). Sin definir, GitHub (`ubuntu-latest`). Con `ubicloud-standard-2`, los runners
+# administrados de Ubicloud, que no consumen minutos de GitHub y cuestan ~6 veces menos.
+# Va a nivel REPO: en plan Free las variables de organizacion no alcanzan repos privados.
+# Se cambia y se vuelve atras sin tocar codigo ni abrir un PR (doctrina 2).
 on:
   workflow_call:
     inputs:
@@ -80,7 +85,7 @@ jobs:
     concurrency:
       group: entrega-${{ inputs.service }}-${{ github.ref }}
       cancel-in-progress: true
-    runs-on: ubuntu-latest
+    runs-on: ${{ vars.CI_RUNNER || 'ubuntu-latest' }}
     timeout-minutes: 30
     outputs:
       tag: ${{ steps.meta.outputs.tag }}
@@ -127,7 +132,7 @@ jobs:
     concurrency:
       group: entrega-deploy-${{ inputs.service }}-${{ github.ref }}
       cancel-in-progress: false
-    runs-on: ubuntu-latest
+    runs-on: ${{ vars.CI_RUNNER || 'ubuntu-latest' }}
     timeout-minutes: 10
     steps:
       - uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
