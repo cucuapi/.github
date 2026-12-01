@@ -9,7 +9,7 @@
 #       ...
 #     entrega:
 #       needs: verify
-#       uses: cucuapi/.github/.github/workflows/build-deploy.yml@main
+#       uses: cucuapi/.github/.github/workflows/build-deploy.yml@v1
 #       with:
 #         service: mi-servicio
 #         values: apps/api/mi-servicio/values-main.yaml
@@ -103,7 +103,8 @@ jobs:
           echo "short=$short" >> "$GITHUB_OUTPUT"
           echo "tag=${SERVICE}-${short}" >> "$GITHUB_OUTPUT"
 
-      - uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
+      # Imágenes base de Docker Hub desde mirror.gcr.io (sin la cuota de pulls); el push sigue a Docker Hub.
+      - uses: cucuapi/.github/actions/setup-buildx@v1
 
       - uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
         if: github.event_name != 'pull_request'

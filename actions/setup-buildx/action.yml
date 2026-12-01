@@ -1,0 +1,33 @@
+# Buildx de la org (SSOT): todo workflow que construye imágenes usa esta acción en lugar de
+# docker/setup-buildx-action directo.
+#
+#   - uses: cucuapi/.github/actions/setup-buildx@v1
+#
+# Por qué: las imágenes base públicas de Docker Hub (node, odoo, python…) se bajaban de
+# docker.io y los runners de Ubicloud comparten IPs, así que los builds caían con
+# `429 Too Many Requests`. Acá BuildKit las baja de mirror.gcr.io (caché pública de Google
+# de Docker Hub, sin esa cuota):
+#   - el mirror sólo aplica a PULLS de docker.io; el push a docker.io/cucuapi/apps sigue
+#     yendo a Docker Hub con el login del workflow;
+#   - lo que el mirror no tiene (imágenes privadas como cucuapi/apps, tags poco usados)
+#     responde 404 y BuildKit cae solo a docker.io;
+#   - la imagen de BuildKit también sale del mirror: setup-buildx la bajaba de Docker Hub
+#     antes del login, o sea anónima y con la cuota más baja.
+# Cambiar o quitar el mirror = editar este archivo y mover el tag v1 al commit nuevo
+# (`git tag -f v1 && git push -f origin v1`): los workflows de toda la org lo toman solos.
+name: setup-buildx
+description: docker/setup-buildx-action con las imágenes de Docker Hub servidas desde mirror.gcr.io
+outputs:
+  name:
+    description: Nombre del builder
+    value: ${{ steps.buildx.outputs.name }}
+runs:
+  using: composite
+  steps:
+    - id: buildx
+      uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
+      with:
+        driver-opts: image=mirror.gcr.io/moby/buildkit:buildx-stable-1@sha256:baf6138eb8c37644800c7c913fba051e840ebb9ba13eaf92d92ef9a1712d0b4c
+        buildkitd-config-inline: |
+          [registry."docker.io"]
+            mirrors = ["mirror.gcr.io"]
