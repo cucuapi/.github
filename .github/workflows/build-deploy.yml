@@ -104,7 +104,7 @@ jobs:
           echo "tag=${SERVICE}-${short}" >> "$GITHUB_OUTPUT"
 
       # Imágenes base de Docker Hub desde mirror.gcr.io (sin la cuota de pulls); el push sigue a Docker Hub.
-      - uses: cucuapi/.github/actions/setup-buildx@v1
+      - uses: cucuapi/.github/actions/setup-buildx@98a4fe36fed63bb35397ba2ea2a8d641e907f445
 
       - uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
         if: github.event_name != 'pull_request'
