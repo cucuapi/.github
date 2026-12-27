@@ -62,7 +62,7 @@ on:
         type: string
         default: main
       platforms:
-        description: Plataformas de la imagen, separadas por coma. Con linux/arm64 (cucu-oke) hace falta health-path
+        description: linux/amd64, o linux/amd64,linux/arm64 para servir también en cucu-oke (exige health-path)
         type: string
         default: linux/amd64
       health-path:
@@ -101,13 +101,26 @@ jobs:
     outputs:
       tag: ${{ steps.meta.outputs.tag }}
       digest: ${{ steps.imagen.outputs.digest }}
+      arm64: ${{ steps.plataformas.outputs.arm64 }}
     steps:
       # Una imagen arm64 que nadie ejecutó no se despliega: con la base fijada a amd64 el build pasa igual.
-      - name: Exigir la prueba de arm64
-        if: contains(inputs.platforms, 'linux/arm64') && inputs.health-path == ''
+      # Lista cerrada: buildx también acepta `arm64` o `linux/aarch64`, que esquivarían la verificación.
+      - name: Validar las plataformas
+        id: plataformas
+        env:
+          PLATFORMS: ${{ inputs.platforms }}
+          HEALTH_PATH: ${{ inputs.health-path }}
         run: |
-          echo "::error::platforms incluye linux/arm64 y falta health-path"
-          exit 1
+          case "$PLATFORMS" in
+            linux/amd64) arm64=false ;;
+            linux/amd64,linux/arm64) arm64=true ;;
+            *) echo "::error::platforms no admitido: $PLATFORMS"; exit 1 ;;
+          esac
+          if [ "$arm64" = true ] && [ -z "$HEALTH_PATH" ]; then
+            echo "::error::una imagen arm64 necesita health-path para probarse"
+            exit 1
+          fi
+          echo "arm64=$arm64" >> "$GITHUB_OUTPUT"
 
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -123,7 +136,7 @@ jobs:
           echo "tag=${SERVICE}-${short}" >> "$GITHUB_OUTPUT"
 
       - uses: docker/setup-qemu-action@99012661954931238ded8c8b007157a8430204e1 # v4.4.0
-        if: contains(inputs.platforms, 'linux/arm64')
+        if: steps.plataformas.outputs.arm64 == 'true'
         with:
           image: mirror.gcr.io/tonistiigi/binfmt:latest@sha256:400a4873b838d1b89194d982c45e5fb3cda4593fbfd7e08a02e76b03b21166f0
           platforms: arm64
@@ -155,8 +168,13 @@ jobs:
   # Corre la imagen publicada en un procesador arm64 de verdad, sin emulación.
   verificar-arm64:
     needs: build
-    if: github.event_name != 'pull_request' && contains(inputs.platforms, 'linux/arm64')
-    runs-on: ${{ vars.CI_RUNNER_ARM || 'ubicloud-standard-2-arm' }}
+    if: github.event_name != 'pull_request' && needs.build.outputs.arm64 == 'true'
+    # Si espera runner y llega un push más nuevo, se cancela: si no, desplegaría después que él la imagen vieja.
+    concurrency:
+      group: entrega-arm64-${{ inputs.service }}-${{ github.ref }}
+      cancel-in-progress: true
+    permissions: {}
+    runs-on: ${{ vars.CI_RUNNER_ARM || 'ubuntu-24.04-arm' }}
     timeout-minutes: 10
     steps:
       - uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
@@ -167,25 +185,31 @@ jobs:
       - name: Arrancar la imagen y pedir su ruta de salud
         env:
           IMAGE: ${{ inputs.image }}@${{ needs.build.outputs.digest }}
-          HEALTH: http://127.0.0.1:${{ inputs.health-port }}${{ inputs.health-path }}
+          PORT: ${{ inputs.health-port }}
+          HEALTH_PATH: ${{ inputs.health-path }}
         run: |
           [ "$(uname -m)" = aarch64 ] || { echo "::error::el runner no es arm64"; exit 1; }
-          docker run -d --name prueba --network host --platform linux/arm64 "$IMAGE"
+          docker pull -q --platform linux/arm64 "$IMAGE"
+          [ "$(docker image inspect -f '{{.Architecture}}' "$IMAGE")" = arm64 ] || { echo "::error::la imagen no es arm64"; exit 1; }
+          trap 'docker rm -f prueba > /dev/null 2>&1 || true' EXIT
+          # Puerto propio del contenedor: si otro proceso del runner ocupa el del servicio, no responde por él.
+          docker run -d --name prueba --platform linux/arm64 -p "127.0.0.1::$PORT" "$IMAGE"
+          address=$(docker port prueba "$PORT/tcp")
           for _ in $(seq 60); do
-            if curl -fsS -m 3 "$HEALTH"; then exit 0; fi
             [ "$(docker inspect -f '{{.State.Running}}' prueba)" = true ] || break
+            if curl -fsS -m 3 "http://$address$HEALTH_PATH"; then exit 0; fi
             sleep 1
           done
           docker logs --tail 50 prueba
-          echo "::error::la imagen arm64 no respondió en $HEALTH"
+          echo "::error::la imagen arm64 no respondió en $HEALTH_PATH"
           exit 1
 
   deploy:
     needs: [build, verificar-arm64]
-    # `!cancelled()` porque verificar-arm64 se saltea en las imágenes sólo amd64; si corre, tiene que pasar.
+    # `!cancelled()` porque verificar-arm64 se saltea en las imágenes sólo amd64. Con arm64 tiene que haber pasado.
     if: >-
       !cancelled() && needs.build.result == 'success'
-      && contains(fromJSON('["success","skipped"]'), needs.verificar-arm64.result)
+      && needs.verificar-arm64.result == (needs.build.outputs.arm64 == 'true' && 'success' || 'skipped')
       && github.event_name != 'pull_request' && github.ref_name == inputs.deploy-branch
     # En serie y sin cancelar: si un deploy se corta a la mitad, la imagen queda publicada y nunca desplegada.
     concurrency:
@@ -201,7 +225,7 @@ jobs:
 
       - name: Comprobar que la imagen existe
         env:
-          IMAGE: ${{ inputs.image }}:${{ needs.build.outputs.tag }}
+          IMAGE: ${{ inputs.image }}@${{ needs.build.outputs.digest }}
         # Apuntar el gitops a una imagen que no está deja los pods en ImagePullBackOff.
         run: docker manifest inspect "$IMAGE" > /dev/null
 
@@ -216,7 +240,8 @@ jobs:
         working-directory: gitops
         shell: bash
         env:
-          TAG: ${{ needs.build.outputs.tag }}
+          # Con arm64 va tag@digest: exactamente la imagen verificada, aunque otra corrida reescriba el tag.
+          TAG: ${{ needs.build.outputs.tag }}${{ needs.build.outputs.arm64 == 'true' && format('@{0}', needs.build.outputs.digest) || '' }}
           VALUES: ${{ inputs.values }}
           TAG_PATH: ${{ inputs.tag-path }}
         # yq lee el valor real del campo y sólo se reescribe la línea que lo tiene: `yq -i` reformatearía el
