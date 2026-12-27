@@ -61,6 +61,17 @@ on:
         description: Rama del repo que despliega; en otra rama sólo se construye
         type: string
         default: main
+      platforms:
+        description: Plataformas de la imagen, separadas por coma. Con linux/arm64 (cucu-oke) hace falta health-path
+        type: string
+        default: linux/amd64
+      health-path:
+        description: Ruta de salud con la que se prueba la imagen arm64 en un runner arm64 antes de desplegar
+        type: string
+        default: ""
+      health-port:
+        type: number
+        default: 8080
     secrets:
       DOCKER_USERNAME:
         required: true
@@ -89,7 +100,15 @@ jobs:
     timeout-minutes: 30
     outputs:
       tag: ${{ steps.meta.outputs.tag }}
+      digest: ${{ steps.imagen.outputs.digest }}
     steps:
+      # Una imagen arm64 que nadie ejecutó no se despliega: con la base fijada a amd64 el build pasa igual.
+      - name: Exigir la prueba de arm64
+        if: contains(inputs.platforms, 'linux/arm64') && inputs.health-path == ''
+        run: |
+          echo "::error::platforms incluye linux/arm64 y falta health-path"
+          exit 1
+
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
@@ -103,6 +122,12 @@ jobs:
           echo "short=$short" >> "$GITHUB_OUTPUT"
           echo "tag=${SERVICE}-${short}" >> "$GITHUB_OUTPUT"
 
+      - uses: docker/setup-qemu-action@99012661954931238ded8c8b007157a8430204e1 # v4.4.0
+        if: contains(inputs.platforms, 'linux/arm64')
+        with:
+          image: mirror.gcr.io/tonistiigi/binfmt:latest@sha256:400a4873b838d1b89194d982c45e5fb3cda4593fbfd7e08a02e76b03b21166f0
+          platforms: arm64
+
       # Imágenes base de Docker Hub desde mirror.gcr.io (sin la cuota de pulls); el push sigue a Docker Hub.
       - uses: cucuapi/.github/actions/setup-buildx@98a4fe36fed63bb35397ba2ea2a8d641e907f445
 
@@ -112,7 +137,8 @@ jobs:
           username: ${{ secrets.DOCKER_USERNAME }}
           password: ${{ secrets.DOCKER_PASSWORD }}
 
-      - uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
+      - id: imagen
+        uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
         with:
           context: ${{ inputs.context }}
           file: ${{ inputs.dockerfile }}
@@ -122,13 +148,45 @@ jobs:
             APP_VERSION=${{ steps.meta.outputs.short }}
             ${{ inputs.build-args }}
             ${{ secrets.BUILD_ARGS }}
-          platforms: linux/amd64
+          platforms: ${{ inputs.platforms }}
           cache-from: type=gha,scope=${{ inputs.service }}
           cache-to: type=gha,mode=max,scope=${{ inputs.service }}
 
-  deploy:
+  # Corre la imagen publicada en un procesador arm64 de verdad, sin emulación.
+  verificar-arm64:
     needs: build
-    if: github.event_name != 'pull_request' && github.ref_name == inputs.deploy-branch
+    if: github.event_name != 'pull_request' && contains(inputs.platforms, 'linux/arm64')
+    runs-on: ${{ vars.CI_RUNNER_ARM || 'ubicloud-standard-2-arm' }}
+    timeout-minutes: 10
+    steps:
+      - uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
+        with:
+          username: ${{ secrets.DOCKER_USERNAME }}
+          password: ${{ secrets.DOCKER_PASSWORD }}
+
+      - name: Arrancar la imagen y pedir su ruta de salud
+        env:
+          IMAGE: ${{ inputs.image }}@${{ needs.build.outputs.digest }}
+          HEALTH: http://127.0.0.1:${{ inputs.health-port }}${{ inputs.health-path }}
+        run: |
+          [ "$(uname -m)" = aarch64 ] || { echo "::error::el runner no es arm64"; exit 1; }
+          docker run -d --name prueba --network host --platform linux/arm64 "$IMAGE"
+          for _ in $(seq 60); do
+            if curl -fsS -m 3 "$HEALTH"; then exit 0; fi
+            [ "$(docker inspect -f '{{.State.Running}}' prueba)" = true ] || break
+            sleep 1
+          done
+          docker logs --tail 50 prueba
+          echo "::error::la imagen arm64 no respondió en $HEALTH"
+          exit 1
+
+  deploy:
+    needs: [build, verificar-arm64]
+    # `!cancelled()` porque verificar-arm64 se saltea en las imágenes sólo amd64; si corre, tiene que pasar.
+    if: >-
+      !cancelled() && needs.build.result == 'success'
+      && contains(fromJSON('["success","skipped"]'), needs.verificar-arm64.result)
+      && github.event_name != 'pull_request' && github.ref_name == inputs.deploy-branch
     # En serie y sin cancelar: si un deploy se corta a la mitad, la imagen queda publicada y nunca desplegada.
     concurrency:
       group: entrega-deploy-${{ inputs.service }}-${{ github.ref }}
