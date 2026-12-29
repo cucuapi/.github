@@ -220,7 +220,9 @@ jobs:
           persist-credentials: false
 
       - id: meta
-        run: echo "short=$(git rev-parse --short=7 HEAD)" >> "$GITHUB_OUTPUT"
+        run: |
+          short=$(git rev-parse --short=7 HEAD)
+          echo "short=$short" >> "$GITHUB_OUTPUT"
 
       - uses: cucuapi/.github/actions/setup-buildx@98a4fe36fed63bb35397ba2ea2a8d641e907f445
 
@@ -261,6 +263,9 @@ jobs:
           docker buildx imagetools create --metadata-file "$metadata" --tag "$IMAGE:$TAG" \
             "$IMAGE@${AMD64:?}" "$IMAGE@${ARM64:?}"
           digest=$(jq -er '."containerimage.descriptor".digest | select(test("^sha256:[a-f0-9]{64}$"))' "$metadata")
+          # Exactamente las dos arquitecturas: verificar-arm64 sólo ejecuta una.
+          arquitecturas=$(docker buildx imagetools inspect --raw "$IMAGE@$digest" | jq -r '[.manifests[].platform | "\(.os)/\(.architecture)"] | sort | join(",")')
+          [ "$arquitecturas" = linux/amd64,linux/arm64 ] || { echo "::error::el índice tiene: $arquitecturas"; exit 1; }
           echo "digest=$digest" >> "$GITHUB_OUTPUT"
 
   # Corre la imagen publicada en un procesador arm64 de verdad, sin emulación.
@@ -349,7 +354,10 @@ jobs:
             # Se comprueba, no se supone: desde la red del contenedor no se llega a internet.
             pid=$(docker inspect -f '{{.State.Pid}}' prueba)
             sudo nsenter -t "$pid" -n true || { docker logs --tail 50 prueba; echo "::error::la imagen se cerró al arrancar"; exit 1; }
-            if sudo nsenter -t "$pid" -n curl -sS -m 3 -o /dev/null https://1.1.1.1 2> /dev/null; then
+            conecta='exec 3<> /dev/tcp/1.1.1.1/443'
+            # Control: si el runner tampoco conecta, el resultado de abajo no probaría nada.
+            timeout 5 bash -c "$conecta" || { echo "::error::el runner no llega a internet: no se puede comprobar el aislamiento"; exit 1; }
+            if sudo nsenter -t "$pid" -n timeout 5 bash -c "$conecta" 2> /dev/null; then
               echo "::error::la red de prueba tiene salida a internet"; exit 1
             fi
             echo "sin salida a internet: comprobado"
