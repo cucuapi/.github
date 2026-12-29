@@ -76,6 +76,10 @@ on:
         description: "Imagen de PostgreSQL para la prueba ARM64 (host postgres, base d, usuario u, clave p). Vacío omite el servicio."
         type: string
         default: ""
+      health-valkey:
+        description: "Imagen de Valkey para la prueba ARM64 (host valkey, puerto 6379, sin clave). Vacío omite el servicio."
+        type: string
+        default: ""
       health-env:
         description: "Variables no secretas para el contenedor de prueba ARM64, una CLAVE=valor por línea"
         type: string
@@ -196,6 +200,13 @@ jobs:
           --health-interval 5s
           --health-timeout 5s
           --health-retries 10
+      valkey:
+        image: ${{ inputs.health-valkey }}
+        options: >-
+          --health-cmd "valkey-cli ping"
+          --health-interval 5s
+          --health-timeout 5s
+          --health-retries 10
     steps:
       - uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
         with:
@@ -208,7 +219,8 @@ jobs:
           PORT: ${{ inputs.health-port }}
           HEALTH_PATH: ${{ inputs.health-path }}
           HEALTH_ENV: ${{ inputs.health-env }}
-          POSTGRES_NETWORK: ${{ job.services.postgres.network }}
+          POSTGRES_ID: ${{ job.services.postgres.id }}
+          VALKEY_ID: ${{ job.services.valkey.id }}
         run: |
           [ "$(uname -m)" = aarch64 ] || { echo "::error::el runner no es arm64"; exit 1; }
           docker pull -q --platform linux/arm64 "$IMAGE"
@@ -216,17 +228,28 @@ jobs:
           args=()
           env_file=""
           trap 'docker rm -f prueba > /dev/null 2>&1 || true; if [ -n "$env_file" ]; then rm -f "$env_file"; fi' EXIT
-          if [ -n "$POSTGRES_NETWORK" ]; then
-            args+=(--network "$POSTGRES_NETWORK")
+          # Con servicios, la prueba corre en una red sin salida: hay APIs que cobran, escriben o sincronizan al arrancar.
+          if [ -n "$POSTGRES_ID$VALKEY_ID" ]; then
+            docker network create --internal prueba-aislada > /dev/null
+            if [ -n "$POSTGRES_ID" ]; then docker network connect --alias postgres prueba-aislada "$POSTGRES_ID"; fi
+            if [ -n "$VALKEY_ID" ]; then docker network connect --alias valkey prueba-aislada "$VALKEY_ID"; fi
+            args+=(--network prueba-aislada)
+          else
+            # Puerto propio del contenedor: si otro proceso del runner ocupa el del servicio, no responde por él.
+            args+=(-p "127.0.0.1::$PORT")
           fi
           if [ -n "$HEALTH_ENV" ]; then
             env_file=$(mktemp)
             printf '%s\n' "$HEALTH_ENV" > "$env_file"
             args+=(--env-file "$env_file")
           fi
-          # Puerto propio del contenedor: si otro proceso del runner ocupa el del servicio, no responde por él.
-          docker run -d --name prueba --platform linux/arm64 -p "127.0.0.1::$PORT" "${args[@]}" "$IMAGE"
-          address=$(docker port prueba "$PORT/tcp")
+          docker run -d --name prueba --platform linux/arm64 "${args[@]}" "$IMAGE"
+          if [ -n "$POSTGRES_ID$VALKEY_ID" ]; then
+            # Una red interna no publica puertos: el runner llega por la IP del contenedor.
+            address="$(docker inspect -f '{{(index .NetworkSettings.Networks "prueba-aislada").IPAddress}}' prueba):$PORT"
+          else
+            address=$(docker port prueba "$PORT/tcp")
+          fi
           for _ in $(seq 60); do
             [ "$(docker inspect -f '{{.State.Running}}' prueba)" = true ] || break
             if curl -fsS -m 3 "http://$address$HEALTH_PATH"; then exit 0; fi
