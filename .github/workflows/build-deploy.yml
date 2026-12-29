@@ -72,6 +72,10 @@ on:
       health-port:
         type: number
         default: 8080
+      health-timeout:
+        description: Segundos para que la imagen arm64 responda a la prueba de salud
+        type: number
+        default: 60
       health-postgres:
         description: "Imagen de PostgreSQL para la prueba ARM64 (host postgres, base d, usuario u, clave p). Vacío omite el servicio."
         type: string
@@ -104,6 +108,9 @@ permissions:
 
 jobs:
   build:
+    env:
+      BUILD_PLATFORM: linux/amd64
+      CACHE_SCOPE: ${{ inputs.service }}
     # Un push más nuevo reemplaza esta construcción: su imagen sería descartada igual.
     concurrency:
       group: entrega-${{ inputs.service }}-${{ github.ref }}
@@ -112,7 +119,7 @@ jobs:
     timeout-minutes: 30
     outputs:
       tag: ${{ steps.meta.outputs.tag }}
-      digest: ${{ steps.imagen.outputs.digest }}
+      digest: ${{ steps.nativa.outputs.digest || steps.imagen.outputs.digest }}
       arm64: ${{ steps.plataformas.outputs.arm64 }}
     steps:
       # Una imagen arm64 que nadie ejecutó no se despliega: con la base fijada a amd64 el build pasa igual.
@@ -122,6 +129,7 @@ jobs:
         env:
           PLATFORMS: ${{ inputs.platforms }}
           HEALTH_PATH: ${{ inputs.health-path }}
+          HEALTH_TIMEOUT: ${{ inputs.health-timeout }}
         run: |
           case "$PLATFORMS" in
             linux/amd64) arm64=false ;;
@@ -130,6 +138,10 @@ jobs:
           esac
           if [ "$arm64" = true ] && [ -z "$HEALTH_PATH" ]; then
             echo "::error::una imagen arm64 necesita health-path para probarse"
+            exit 1
+          fi
+          if [ "$arm64" = true ] && ! [[ "$HEALTH_TIMEOUT" =~ ^[1-9][0-9]*$ ]]; then
+            echo "::error::health-timeout debe ser un número entero positivo"
             exit 1
           fi
           echo "arm64=$arm64" >> "$GITHUB_OUTPUT"
@@ -147,12 +159,6 @@ jobs:
           echo "short=$short" >> "$GITHUB_OUTPUT"
           echo "tag=${SERVICE}-${short}" >> "$GITHUB_OUTPUT"
 
-      - uses: docker/setup-qemu-action@99012661954931238ded8c8b007157a8430204e1 # v4.4.0
-        if: steps.plataformas.outputs.arm64 == 'true'
-        with:
-          image: mirror.gcr.io/tonistiigi/binfmt:latest@sha256:400a4873b838d1b89194d982c45e5fb3cda4593fbfd7e08a02e76b03b21166f0
-          platforms: arm64
-
       # Imágenes base de Docker Hub desde mirror.gcr.io (sin la cuota de pulls); el push sigue a Docker Hub.
       - uses: cucuapi/.github/actions/setup-buildx@98a4fe36fed63bb35397ba2ea2a8d641e907f445
 
@@ -163,6 +169,7 @@ jobs:
           password: ${{ secrets.DOCKER_PASSWORD }}
 
       - id: imagen
+        if: steps.plataformas.outputs.arm64 == 'false' || github.event_name == 'pull_request'
         uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
         with:
           context: ${{ inputs.context }}
@@ -173,21 +180,99 @@ jobs:
             APP_VERSION=${{ steps.meta.outputs.short }}
             ${{ inputs.build-args }}
             ${{ secrets.BUILD_ARGS }}
-          platforms: ${{ inputs.platforms }}
+          platforms: linux/amd64
           cache-from: type=gha,scope=${{ inputs.service }}
           cache-to: type=gha,mode=max,scope=${{ inputs.service }}
 
+      - id: nativa
+        if: steps.plataformas.outputs.arm64 == 'true' && github.event_name != 'pull_request'
+        uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
+        with: &por-digest
+          context: ${{ inputs.context }}
+          file: ${{ inputs.dockerfile }}
+          outputs: type=image,name=${{ inputs.image }},push-by-digest=true,name-canonical=true,push=true
+          # Evitar manifiestos unknown/unknown en el índice de containerd y CRI-O.
+          provenance: false
+          sbom: false
+          build-args: |
+            APP_VERSION=${{ steps.meta.outputs.short }}
+            ${{ inputs.build-args }}
+            ${{ secrets.BUILD_ARGS }}
+          platforms: ${{ env.BUILD_PLATFORM }}
+          cache-from: type=gha,scope=${{ env.CACHE_SCOPE }}
+          cache-to: type=gha,mode=max,scope=${{ env.CACHE_SCOPE }}
+
+  build-arm64:
+    if: github.event_name != 'pull_request' && inputs.platforms == 'linux/amd64,linux/arm64' && inputs.health-path != ''
+    concurrency:
+      group: entrega-build-arm64-${{ inputs.service }}-${{ github.ref }}
+      cancel-in-progress: true
+    runs-on: ${{ vars.CI_RUNNER_ARM || 'ubuntu-24.04-arm' }}
+    timeout-minutes: 30
+    env:
+      BUILD_PLATFORM: linux/arm64
+      CACHE_SCOPE: ${{ inputs.service }}-arm64
+    outputs:
+      digest: ${{ steps.nativa.outputs.digest }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - id: meta
+        run: echo "short=$(git rev-parse --short=7 HEAD)" >> "$GITHUB_OUTPUT"
+
+      - uses: cucuapi/.github/actions/setup-buildx@98a4fe36fed63bb35397ba2ea2a8d641e907f445
+
+      - uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
+        with:
+          username: ${{ secrets.DOCKER_USERNAME }}
+          password: ${{ secrets.DOCKER_PASSWORD }}
+
+      - id: nativa
+        uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
+        with: *por-digest
+
+  indice:
+    needs: [build, build-arm64]
+    concurrency:
+      group: entrega-indice-${{ inputs.service }}-${{ github.ref }}
+      cancel-in-progress: true
+    runs-on: ${{ vars.CI_RUNNER || 'ubuntu-latest' }}
+    timeout-minutes: 5
+    outputs:
+      digest: ${{ steps.indice.outputs.digest }}
+    steps:
+      - uses: cucuapi/.github/actions/setup-buildx@98a4fe36fed63bb35397ba2ea2a8d641e907f445
+
+      - uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
+        with:
+          username: ${{ secrets.DOCKER_USERNAME }}
+          password: ${{ secrets.DOCKER_PASSWORD }}
+
+      - id: indice
+        env:
+          IMAGE: ${{ inputs.image }}
+          TAG: ${{ needs.build.outputs.tag }}
+          AMD64: ${{ needs.build.outputs.digest }}
+          ARM64: ${{ needs.build-arm64.outputs.digest }}
+        run: |
+          metadata=$(mktemp)
+          docker buildx imagetools create --metadata-file "$metadata" --tag "$IMAGE:$TAG" \
+            "$IMAGE@${AMD64:?}" "$IMAGE@${ARM64:?}"
+          digest=$(jq -er '."containerimage.descriptor".digest | select(test("^sha256:[a-f0-9]{64}$"))' "$metadata")
+          echo "digest=$digest" >> "$GITHUB_OUTPUT"
+
   # Corre la imagen publicada en un procesador arm64 de verdad, sin emulación.
   verificar-arm64:
-    needs: build
-    if: github.event_name != 'pull_request' && needs.build.outputs.arm64 == 'true'
+    needs: indice
     # Si espera runner y llega un push más nuevo, se cancela: si no, desplegaría después que él la imagen vieja.
     concurrency:
       group: entrega-arm64-${{ inputs.service }}-${{ github.ref }}
       cancel-in-progress: true
     permissions: {}
     runs-on: ${{ vars.CI_RUNNER_ARM || 'ubuntu-24.04-arm' }}
-    timeout-minutes: 10
+    timeout-minutes: 30
     services:
       postgres:
         image: ${{ inputs.health-postgres }}
@@ -215,7 +300,8 @@ jobs:
 
       - name: Arrancar la imagen y pedir su ruta de salud
         env:
-          IMAGE: ${{ inputs.image }}@${{ needs.build.outputs.digest }}
+          IMAGE: ${{ inputs.image }}@${{ needs.indice.outputs.digest }}
+          HEALTH_TIMEOUT: ${{ inputs.health-timeout }}
           PORT: ${{ inputs.health-port }}
           HEALTH_PATH: ${{ inputs.health-path }}
           HEALTH_ENV: ${{ inputs.health-env }}
@@ -227,10 +313,23 @@ jobs:
           [ "$(docker image inspect -f '{{.Architecture}}' "$IMAGE")" = arm64 ] || { echo "::error::la imagen no es arm64"; exit 1; }
           args=()
           env_file=""
-          trap 'docker rm -f prueba > /dev/null 2>&1 || true; if [ -n "$env_file" ]; then rm -f "$env_file"; fi' EXIT
+          network=""
+          # shellcheck disable=SC2329 # El trap EXIT invoca la función.
+          limpiar() {
+            docker rm -f prueba > /dev/null 2>&1 || true
+            if [ -n "$network" ]; then
+              for service in "$POSTGRES_ID" "$VALKEY_ID"; do
+                [ -n "$service" ] || continue
+                docker network disconnect -f "$network" "$service" || true
+              done
+              docker network rm "$network" || true
+            fi
+            if [ -n "$env_file" ]; then rm -f "$env_file"; fi
+          }
+          trap limpiar EXIT
           # Con servicios, la prueba corre en una red sin salida: hay APIs que cobran, escriben o sincronizan al arrancar.
           if [ -n "$POSTGRES_ID$VALKEY_ID" ]; then
-            docker network create --internal prueba-aislada > /dev/null
+            network=$(docker network create --internal prueba-aislada)
             if [ -n "$POSTGRES_ID" ]; then docker network connect --alias postgres prueba-aislada "$POSTGRES_ID"; fi
             if [ -n "$VALKEY_ID" ]; then docker network connect --alias valkey prueba-aislada "$VALKEY_ID"; fi
             args+=(--network prueba-aislada)
@@ -247,12 +346,23 @@ jobs:
           if [ -n "$POSTGRES_ID$VALKEY_ID" ]; then
             # Una red interna no publica puertos: el runner llega por la IP del contenedor.
             address="$(docker inspect -f '{{(index .NetworkSettings.Networks "prueba-aislada").IPAddress}}' prueba):$PORT"
+            # Se comprueba, no se supone: desde la red del contenedor no se llega a internet.
+            pid=$(docker inspect -f '{{.State.Pid}}' prueba)
+            sudo nsenter -t "$pid" -n true || { docker logs --tail 50 prueba; echo "::error::la imagen se cerró al arrancar"; exit 1; }
+            if sudo nsenter -t "$pid" -n curl -sS -m 3 -o /dev/null https://1.1.1.1 2> /dev/null; then
+              echo "::error::la red de prueba tiene salida a internet"; exit 1
+            fi
+            echo "sin salida a internet: comprobado"
           else
             address=$(docker port prueba "$PORT/tcp")
           fi
-          for _ in $(seq 60); do
+          deadline=$((SECONDS + HEALTH_TIMEOUT))
+          while (( SECONDS < deadline )); do
             [ "$(docker inspect -f '{{.State.Running}}' prueba)" = true ] || break
-            if curl -fsS -m 3 "http://$address$HEALTH_PATH"; then exit 0; fi
+            remaining=$((deadline - SECONDS))
+            (( remaining > 0 )) || break
+            if (( remaining > 3 )); then remaining=3; fi
+            if curl -fsS -m "$remaining" "http://$address$HEALTH_PATH"; then exit 0; fi
             sleep 1
           done
           docker logs --tail 50 prueba
@@ -260,11 +370,13 @@ jobs:
           exit 1
 
   deploy:
-    needs: [build, verificar-arm64]
-    # `!cancelled()` porque verificar-arm64 se saltea en las imágenes sólo amd64. Con arm64 tiene que haber pasado.
+    needs: [build, indice, verificar-arm64]
+    # `!cancelled()` porque indice y verificar-arm64 se saltean en las imágenes sólo amd64. Con arm64 tiene que haber pasado.
     if: >-
       !cancelled() && needs.build.result == 'success'
+      && needs.indice.result == (needs.build.outputs.arm64 == 'true' && 'success' || 'skipped')
       && needs.verificar-arm64.result == (needs.build.outputs.arm64 == 'true' && 'success' || 'skipped')
+      && (needs.build.outputs.arm64 == 'false' || needs.indice.outputs.digest != '')
       && github.event_name != 'pull_request' && github.ref_name == inputs.deploy-branch
     # En serie y sin cancelar: si un deploy se corta a la mitad, la imagen queda publicada y nunca desplegada.
     concurrency:
@@ -280,7 +392,7 @@ jobs:
 
       - name: Comprobar que la imagen existe
         env:
-          IMAGE: ${{ inputs.image }}@${{ needs.build.outputs.digest }}
+          IMAGE: ${{ inputs.image }}@${{ needs.build.outputs.arm64 == 'true' && needs.indice.outputs.digest || needs.build.outputs.digest }}
         # Apuntar el gitops a una imagen que no está deja los pods en ImagePullBackOff.
         run: docker manifest inspect "$IMAGE" > /dev/null
 
@@ -296,7 +408,7 @@ jobs:
         shell: bash
         env:
           # Con arm64 va tag@digest: exactamente la imagen verificada, aunque otra corrida reescriba el tag.
-          TAG: ${{ needs.build.outputs.tag }}${{ needs.build.outputs.arm64 == 'true' && format('@{0}', needs.build.outputs.digest) || '' }}
+          TAG: ${{ needs.build.outputs.tag }}${{ needs.build.outputs.arm64 == 'true' && format('@{0}', needs.indice.outputs.digest) || '' }}
           VALUES: ${{ inputs.values }}
           TAG_PATH: ${{ inputs.tag-path }}
         # yq lee el valor real del campo y sólo se reescribe la línea que lo tiene: `yq -i` reformatearía el
