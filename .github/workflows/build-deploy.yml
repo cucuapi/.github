@@ -72,6 +72,14 @@ on:
       health-port:
         type: number
         default: 8080
+      health-postgres:
+        description: "Imagen de PostgreSQL para la prueba ARM64 (host postgres, base d, usuario u, clave p). Vacío omite el servicio."
+        type: string
+        default: ""
+      health-env:
+        description: "Variables no secretas para el contenedor de prueba ARM64, una CLAVE=valor por línea"
+        type: string
+        default: ""
     secrets:
       DOCKER_USERNAME:
         required: true
@@ -176,6 +184,18 @@ jobs:
     permissions: {}
     runs-on: ${{ vars.CI_RUNNER_ARM || 'ubuntu-24.04-arm' }}
     timeout-minutes: 10
+    services:
+      postgres:
+        image: ${{ inputs.health-postgres }}
+        env:
+          POSTGRES_USER: u
+          POSTGRES_PASSWORD: p
+          POSTGRES_DB: d
+        options: >-
+          --health-cmd "pg_isready -h 127.0.0.1 -U u -d d"
+          --health-interval 5s
+          --health-timeout 5s
+          --health-retries 10
     steps:
       - uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
         with:
@@ -187,13 +207,25 @@ jobs:
           IMAGE: ${{ inputs.image }}@${{ needs.build.outputs.digest }}
           PORT: ${{ inputs.health-port }}
           HEALTH_PATH: ${{ inputs.health-path }}
+          HEALTH_ENV: ${{ inputs.health-env }}
+          POSTGRES_NETWORK: ${{ job.services.postgres.network }}
         run: |
           [ "$(uname -m)" = aarch64 ] || { echo "::error::el runner no es arm64"; exit 1; }
           docker pull -q --platform linux/arm64 "$IMAGE"
           [ "$(docker image inspect -f '{{.Architecture}}' "$IMAGE")" = arm64 ] || { echo "::error::la imagen no es arm64"; exit 1; }
-          trap 'docker rm -f prueba > /dev/null 2>&1 || true' EXIT
+          args=()
+          env_file=""
+          trap 'docker rm -f prueba > /dev/null 2>&1 || true; if [ -n "$env_file" ]; then rm -f "$env_file"; fi' EXIT
+          if [ -n "$POSTGRES_NETWORK" ]; then
+            args+=(--network "$POSTGRES_NETWORK")
+          fi
+          if [ -n "$HEALTH_ENV" ]; then
+            env_file=$(mktemp)
+            printf '%s\n' "$HEALTH_ENV" > "$env_file"
+            args+=(--env-file "$env_file")
+          fi
           # Puerto propio del contenedor: si otro proceso del runner ocupa el del servicio, no responde por él.
-          docker run -d --name prueba --platform linux/arm64 -p "127.0.0.1::$PORT" "$IMAGE"
+          docker run -d --name prueba --platform linux/arm64 -p "127.0.0.1::$PORT" "${args[@]}" "$IMAGE"
           address=$(docker port prueba "$PORT/tcp")
           for _ in $(seq 60); do
             [ "$(docker inspect -f '{{.State.Running}}' prueba)" = true ] || break
